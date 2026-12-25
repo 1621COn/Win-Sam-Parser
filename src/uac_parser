@@ -1,0 +1,184 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+//SAM  binary structure constants
+#define SAM_F_MIN_SIZE 0x48 // Minimum valid size to safely read 32-bit UAC at 0x38
+#define SAM_F_STANDARD_SIZE 0x50 // Standard 80-byte F-value length
+#define UAC_OFFSET 0x38 // Offset of UserAccountControl flags (little-endian)
+
+// UserAccountControl bitmasks (16-bit / 32-bit flags defined by MS-SAMR)
+#define UAC_ACCOUNT_DISABLE (1U << 0) // 0x0001
+#define UAC_HOMEDIR_REQUIRED (1 << 1) // 0x0002
+#define UAC_PASSWD_NOTREQD (1 << 2) // 0x0004
+#define UAC_TEMP_DUPLICATE (1 << 3) // 0x0008
+#define UAC_NORMAL_ACCOUNT (1 << 4) // 0x0010
+#define UAC_MNS_LOGON_ACCOUNT (1 << 5) // 0x0020
+#define UAC_DONT_EXPIRE_PASSWD (1 << 6) // 0x0040
+#define UAC_ACCOUNT_LOCKOUT (1 << 7) // 0x0080
+
+// Read a 32-bit little-endian integer safely regardless of host CPU endianness
+uint32_t read_u32_le(const uint8_t *buf, size_t offset) {
+return ((uint32_t)buf[offset]) |
+((uint32_t)buf[offset + 1] << 8) |
+((uint32_t)buf[offset + 2] << 16) |
+((uint32_t)buf[offset + 3] << 24);
+}
+
+
+void audit_uac_flags(const uint8_t *buf) {
+uint32_t uac = read_u32_le(buf, UAC_OFFSET);
+uint8_t low_byte = buf[UAC_OFFSET];
+
+printf("\nSAM 'F' Value\n");
+printf("Offset 0x%02X (Low Byte) : 0x%02X\n", UAC_OFFSET, low_byte);
+printf("Full 32-bit UAC Field : 0x%08X\n", uac);
+printf("Account Status : %s\n\n",
+(uac & UAC_ACCOUNT_DISABLE) ? "DISABLED (Locked)" : "ENABLED (Active)");
+
+printf("Flag Breakdown:\n");
+printf(" [%c] 0x0001 ACCOUNT_DISABLE\n", (uac & UAC_ACCOUNT_DISABLE) ? 'X' : ' ');
+printf(" [%c] 0x0002 HOMEDIR_REQUIRED\n", (uac & UAC_HOMEDIR_REQUIRED) ? 'X' : ' ');
+printf(" [%c] 0x0004 PASSWD_NOTREQD\n", (uac & UAC_PASSWD_NOTREQD) ? 'X' : ' ');
+printf(" [%c] 0x0008 TEMP_DUPLICATE\n", (uac & UAC_TEMP_DUPLICATE) ? 'X' : ' ');
+printf(" [%c] 0x0010 NORMAL_ACCOUNT\n", (uac & UAC_NORMAL_ACCOUNT) ? 'X' : ' ');
+printf(" [%c] 0x0040 DONT_EXPIRE_PASSWD\n", (uac & UAC_DONT_EXPIRE_PASSWD) ? 'X' : ' ');
+printf(" [%c] 0x0080 ACCOUNT_LOCKOUT\n\n", (uac & UAC_ACCOUNT_LOCKOUT) ? 'X' : ' ');
+}
+
+// Print a clean hex dump around offset 0x38
+void print_hex_context(const uint8_t *buf, size_t len) {
+printf("Hex Context (0x30 - 0x3F):\n ");
+for (size_t i = 0x30; i < 0x40 && i < len; i++) {
+if (i == UAC_OFFSET) {
+printf("[%02X] ", buf[i]); // Highlight target byte
+} else {
+printf("%02X ", buf[i]);
+}
+}
+printf("\n\n");
+}
+
+// Generate an 80-byte synthetic SAM 'F' binary for safe offline testing
+int generate_sample(const char *filename) {
+uint8_t sample[SAM_F_STANDARD_SIZE] = {0};
+sample[0x00] = 0x02; // Standard SAM F-value revision
+sample[0x30] = 0xF4; // RID 500 (0x000001F4) in little-endian
+sample[0x31] = 0x01;
+sample[0x38] = 0x11; // NORMAL_ACCOUNT (0x10) | ACCOUNT_DISABLE (0x01)
+
+FILE *fp = fopen(filename, "wb");
+if (!fp) {
+perror("Error creating sample file");
+return 1;
+}
+fwrite(sample, sizeof(uint8_t), SAM_F_STANDARD_SIZE, fp);
+fclose(fp);
+
+printf("Generated sample binary: %s (%d bytes, offset 0x38 = 0x11)\n",
+filename, SAM_F_STANDARD_SIZE);
+return 0;
+}
+
+void print_usage(const char *prog) {
+printf("Usage:\n");
+printf(" %s --generate <out.bin> Create a synthetic 80-byte SAM 'F' binary\n", prog);
+printf(" %s <in.bin> Inspect and audit UserAccountControl flags\n", prog);
+printf(" %s <in.bin> --enable <out.bin> Clear ACCOUNT_DISABLE bit (0x11 -> 0x10)\n", prog);
+printf(" %s <in.bin> --disable <out.bin> Set ACCOUNT_DISABLE bit (0x10 -> 0x11)\n", prog);
+}
+
+int main(int argc, char *argv[]) {
+if (argc < 2) {
+print_usage(argv[0]);
+return 1;
+}
+
+// Mode 1: Generate a safe synthetic sample file
+if (strcmp(argv[1], "--generate") == 0) {
+if (argc < 3) {
+fprintf(stderr, "Error: Specify output filename.\n");
+return 1;
+}
+return generate_sample(argv[2]);
+}
+
+// Load input binary file
+const char *in_file = argv[1];
+FILE *fp = fopen(in_file, "rb");
+if (!fp) {
+perror("Error opening input file");
+return 1;
+}
+
+fseek(fp, 0, SEEK_END);
+long file_size = ftell(fp);
+rewind(fp);
+
+if (file_size < SAM_F_MIN_SIZE) {
+fprintf(stderr, "Error: File too small (%ld bytes). Expected at least %d bytes.\n",
+file_size, SAM_F_MIN_SIZE);
+fclose(fp);
+return 1;
+}
+
+uint8_t *buffer = malloc((size_t)file_size);
+if (!buffer) {
+fprintf(stderr, "Error: Memory allocation failed.\n");
+fclose(fp);
+return 1;
+}
+
+if (fread(buffer, 1, (size_t)file_size, fp) != (size_t)file_size) {
+fprintf(stderr, "Error: Failed to read complete file.\n");
+free(buffer);
+fclose(fp);
+return 1;
+}
+fclose(fp);
+
+// Mode 2: Inspect only
+if (argc == 2) {
+audit_uac_flags(buffer);
+print_hex_context(buffer, (size_t)file_size);
+free(buffer);
+return 0;
+}
+
+//Modify bit 0 and write to a new output file
+if (argc == 4 && (strcmp(argv[2], "--enable") == 0 || strcmp(argv[2], "--disable") == 0)) {
+const char *out_file = argv[3];
+
+printf("Before modification:");
+audit_uac_flags(buffer);
+
+if (strcmp(argv[2], "--enable") == 0) {
+// Clear bit 0 using bitwise AND + One's Complement (~)
+buffer[UAC_OFFSET] &= ~UAC_ACCOUNT_DISABLE;
+} else {
+// Set bit 0 using bitwise OR
+buffer[UAC_OFFSET] |= UAC_ACCOUNT_DISABLE;
+}
+
+FILE *out_fp = fopen(out_file, "wb");
+if (!out_fp) {
+perror("Error writing output file");
+free(buffer);
+return 1;
+}
+fwrite(buffer, 1, (size_t)file_size, out_fp);
+fclose(out_fp);
+
+printf("After modification (saved to %s):", out_file);
+audit_uac_flags(buffer);
+print_hex_context(buffer, (size_t)file_size);
+
+free(buffer);
+return 0;
+}
+
+print_usage(argv[0]);
+free(buffer);
+return 1;
+}
