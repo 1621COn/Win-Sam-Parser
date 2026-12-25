@@ -16,8 +16,17 @@ This tool formalizes that low-level hex edit into clean, portable C11 code—dem
 
 **Sample Code of bitwise math**
 ```c
+#include <stdint.h>
 #define ACCOUNT_DISABLE (1U << 0)
 uint8_t sam_flag_bytes = 0x11; // 0001 0001
 //bitwise AND & (One's Complement) 0001 0001 -> 1110 1110 -> 0001 00000  
 sam_flag_bytes &= ~ACCOUNT_DISABLE;
 ```
+
+
+
+
+
+# Disclaimer:
+**This project is built strictly for educational, forensic analysis, and authorized system recovery purposes. Always test against isolated virtual machines or synthetic binary samples, and never modify system hives on machines you do not own or have explicit permission to administer.**
+
